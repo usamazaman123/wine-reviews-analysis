@@ -1,0 +1,200 @@
+---
+title: "Wine Reviews Analysis"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Data Preparation
+
+## Load Required Libraries
+```{r libraries}
+library(tidyverse)
+library(tidytext)
+library(tm)
+library(wordcloud)
+library(ggplot2)
+library(RColorBrewer)
+library(topicmodels)
+library(reshape2)
+library(widyr)
+library(dplyr)
+library(igraph)
+library(ggraph)
+```
+
+## Load and Clean Data
+```{r load_data}
+# Load dataset
+df <- read.csv("D:/sentiementAnalysis/Data/MS4S09_CW_Reviews.csv", stringsAsFactors = FALSE)
+
+# Initial cleaning
+df[df == ""] <- NA
+colnames(df)[1] <- "id"
+df <- df %>% select(-region_2, -taster_name, -taster_twitter_handle, -designation)
+
+# Handle missing values
+df$country[is.na(df$country)] <- "Unknown"
+df$province[is.na(df$province)] <- "Unknown"
+df$price[is.na(df$price)] <- mean(df$price, na.rm = TRUE)
+
+# Verify cleaning
+colnames(df)
+print(sum(is.na(df$country)))
+print(sum(is.na(df$price)))
+```
+
+# Exploratory Data Analysis
+
+## Price Distribution Analysis
+```{r price_analysis}
+# Create transformed price column
+df <- df %>% mutate(log_price = log(price + 1))
+
+# Price distribution visualizations
+ggplot(df, aes(x = price)) +
+  geom_histogram(binwidth = 50, fill = "lightblue", color = "black", alpha = 0.7) +
+  labs(title = "Histogram of Prices After Imputation", x = "Price", y = "Frequency")
+
+ggplot(df, aes(x = log_price)) +
+  geom_histogram(binwidth = 0.1, fill = "lightblue", color = "black", alpha = 0.7) +
+  labs(title = "Histogram of Log-Transformed Prices", x = "Log(Price + 1)", y = "Frequency")
+```
+
+# Sentiment Analysis
+
+## Perform Sentiment Analysis
+```{r sentiment}
+# Analyze title sentiment
+title_sentiment <- df %>%
+  unnest_tokens(word, title) %>%
+  inner_join(get_sentiments("bing")) %>%
+  count(id, sentiment) %>%
+  pivot_wider(names_from = sentiment, values_from = n, values_fill = 0) %>%
+  mutate(total_sentiment = positive - negative,
+         title_sentiment = case_when(
+           total_sentiment > 0 ~ "Positive",
+           total_sentiment < 0 ~ "Negative",
+           TRUE ~ "Neutral"
+         ))
+
+# Analyze description sentiment
+description_sentiment <- df %>%
+  unnest_tokens(word, description) %>%
+  inner_join(get_sentiments("bing")) %>%
+  count(id, sentiment) %>%
+  pivot_wider(names_from = sentiment, values_from = n, values_fill = 0) %>%
+  mutate(total_sentiment = positive - negative,
+         description_sentiment = case_when(
+           total_sentiment > 0 ~ "Positive",
+           total_sentiment < 0 ~ "Negative",
+           TRUE ~ "Neutral"
+         ))
+
+# Merge results
+df <- df %>%
+  left_join(title_sentiment %>% select(id, title_sentiment)) %>%
+  left_join(description_sentiment %>% select(id, description_sentiment))
+```
+
+## Sentiment Visualizations
+```{r sentiment_viz}
+# Sentiment distribution plots
+ggplot(df, aes(x = title_sentiment, fill = title_sentiment)) +
+  geom_bar() +
+  labs(title = "Sentiment Distribution in Titles")
+
+ggplot(df, aes(x = description_sentiment, fill = description_sentiment)) +
+  geom_bar() +
+  labs(title = "Sentiment Distribution in Descriptions")
+
+# Sentiment by price category
+df <- df %>%
+  mutate(price_category = cut(price, 
+                            breaks = c(-Inf, 20, 50, 100, Inf),
+                            labels = c("Budget", "Mid-Range", "Premium", "Luxury")))
+
+ggplot(df, aes(x = price_category, fill = description_sentiment)) +
+  geom_bar(position = "dodge") +
+  labs(title = "Sentiment by Price Category")
+```
+
+# Topic Modeling
+
+## LDA Analysis
+```{r topic_modeling}
+# Create DTM
+dtm <- df %>%
+  unnest_tokens(word, description) %>%
+  anti_join(stop_words) %>%
+  count(id, word) %>%
+  cast_dtm(document = id, term = word, value = n)
+
+# Run LDA
+set.seed(123)
+lda_model <- LDA(dtm, k = 5, control = list(seed = 123))
+
+# Visualize topics
+lda_topics <- tidy(lda_model, matrix = "beta")
+
+top_terms <- lda_topics %>%
+  group_by(topic) %>%
+  slice_max(beta, n = 10) %>%
+  ungroup()
+
+ggplot(top_terms, aes(reorder_within(term, beta, topic), beta, fill = factor(topic))) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~ topic, scales = "free") +
+  coord_flip() +
+  scale_x_reordered()
+```
+
+# Clustering Analysis
+
+## K-Means Clustering
+```{r clustering}
+# Prepare data
+df_numeric <- df %>%
+  select(points, price) %>%
+  scale()
+
+# Elbow method
+wcss <- map_dbl(1:10, ~kmeans(df_numeric, .x)$tot.withinss)
+ggplot(data.frame(k = 1:10, wcss = wcss), aes(k, wcss)) +
+  geom_line() +
+  geom_point() +
+  labs(title = "Elbow Method")
+
+# Final clustering
+set.seed(123)
+kmeans_model <- kmeans(df_numeric, centers = 4)
+df$cluster <- as.factor(kmeans_model$cluster)
+
+# Cluster visualization
+ggplot(df, aes(price, points, color = cluster)) +
+  geom_point(alpha = 0.5) +
+  labs(title = "Wine Clusters by Price and Points")
+```
+
+# Network Analysis
+
+## Word Associations
+```{r network}
+word_pairs <- df %>%
+  unnest_tokens(word, description) %>%
+  filter(!word %in% stop_words$word) %>%
+  pairwise_count(word, id, sort = TRUE)
+
+graph <- graph_from_data_frame(word_pairs[1:50, ])
+
+ggraph(graph, layout = "fr") +
+  geom_edge_link(aes(edge_alpha = n)) +
+  geom_node_point(color = "lightblue", size = 5) +
+  geom_node_text(aes(label = name), repel = TRUE) +
+  theme_void() +
+  labs(title = "Word Association Network")
+```
